@@ -683,6 +683,68 @@ ioctl_io_nr!(BLKPBSZGET, 0x12, 123);
 ioctl_io_nr!(BLKIOMIN, 0x12, 120);
 ioctl_io_nr!(BLKIOOPT, 0x12, 121);
 ioctl_ior_nr!(BLKGETSIZE64, 0x12, 114, u64);
+ioctl_io_nr!(BLKDISCARD, 0x12, 119);
+ioctl_io_nr!(BLKZEROOUT, 0x12, 127);
+
+/// Returns true if `fd` refers to a block device.
+fn fd_is_block_device(fd: libc::c_int) -> bool {
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: FFI call with valid fd and buffer
+    let ret = unsafe { libc::fstat(fd, stat.as_mut_ptr()) };
+    if ret != 0 {
+        return false;
+    }
+    // SAFETY: stat is valid at this point
+    unsafe { (*stat.as_ptr()).st_mode & S_IFMT == S_IFBLK }
+}
+
+/// Discard a byte range, dispatching to the right primitive for files vs.
+/// block devices.
+///
+/// Block devices (e.g. ZFS zvols, LVM thin volumes) reject
+/// `fallocate(PUNCH_HOLE)` with `EOPNOTSUPP` even when they support
+/// discard via the `BLKDISCARD` ioctl. See cloud-hypervisor#8127.
+pub fn punch_hole_dispatch(fd: libc::c_int, offset: u64, length: u64) -> io::Result<()> {
+    if fd_is_block_device(fd) {
+        let range: [u64; 2] = [offset, length];
+        // SAFETY: FFI call; range is a valid 2*u64 buffer.
+        let ret = unsafe { libc::ioctl(fd, BLKDISCARD() as _, &range) };
+        if ret != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    } else {
+        let mode = FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE;
+        // SAFETY: FFI call with valid arguments
+        let ret =
+            unsafe { libc::fallocate(fd, mode, offset as libc::off_t, length as libc::off_t) };
+        if ret != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// Write-zeroes a byte range, dispatching to the right primitive for
+/// files vs. block devices.
+pub fn write_zeroes_dispatch(fd: libc::c_int, offset: u64, length: u64) -> io::Result<()> {
+    if fd_is_block_device(fd) {
+        let range: [u64; 2] = [offset, length];
+        // SAFETY: FFI call; range is a valid 2*u64 buffer.
+        let ret = unsafe { libc::ioctl(fd, BLKZEROOUT() as _, &range) };
+        if ret != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    } else {
+        let mode = FALLOC_FL_ZERO_RANGE | FALLOC_FL_KEEP_SIZE;
+        // SAFETY: FFI call with valid arguments
+        let ret =
+            unsafe { libc::fallocate(fd, mode, offset as libc::off_t, length as libc::off_t) };
+        if ret != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
 
 /// Returns `(logical_size, physical_size)` in bytes for regular files and block devices.
 ///

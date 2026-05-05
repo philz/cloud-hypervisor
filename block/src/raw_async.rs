@@ -11,7 +11,10 @@ use vmm_sys_util::eventfd::EventFd;
 
 use crate::async_io::{AsyncIo, AsyncIoError, AsyncIoResult};
 use crate::error::{BlockError, BlockErrorKind, BlockResult};
-use crate::{BatchRequest, RequestType, SECTOR_SIZE};
+use crate::{
+    BatchRequest, RequestType, SECTOR_SIZE, fd_is_block_device, punch_hole_dispatch,
+    write_zeroes_dispatch,
+};
 
 pub struct RawFileAsync {
     fd: RawFd,
@@ -40,6 +43,29 @@ impl RawFileAsync {
             eventfd,
             alignment: SECTOR_SIZE,
         })
+    }
+
+    /// Run a sync operation against `self.fd` and post a `Nop` CQE so the
+    /// completion is delivered through the io_uring CQ. Used for ops that
+    /// io_uring cannot submit directly (e.g. `BLKDISCARD` on block devices).
+    fn submit_sync_with_nop<F>(&mut self, user_data: u64, op: F) -> AsyncIoResult<()>
+    where
+        F: FnOnce(libc::c_int) -> std::io::Result<()>,
+    {
+        op(self.fd).map_err(AsyncIoError::PunchHole)?;
+        let (submitter, mut sq, _) = self.io_uring.split();
+        // SAFETY: Nop takes no arguments; user_data is opaque.
+        unsafe {
+            sq.push(&opcode::Nop::new().build().user_data(user_data))
+                .map_err(|e| {
+                    AsyncIoError::PunchHole(Error::other(format!(
+                        "Submission queue is full: {e:?}"
+                    )))
+                })?;
+        }
+        sq.sync();
+        submitter.submit().map_err(AsyncIoError::PunchHole)?;
+        Ok(())
     }
 }
 
@@ -215,6 +241,16 @@ impl AsyncIo for RawFileAsync {
     }
 
     fn punch_hole(&mut self, offset: u64, length: u64, user_data: u64) -> AsyncIoResult<()> {
+        // Block devices (e.g. ZFS zvols) reject fallocate(PUNCH_HOLE) but
+        // honor BLKDISCARD. io_uring has no opcode for BLKDISCARD, so do
+        // the operation synchronously and post a Nop CQE to deliver the
+        // completion through the same path as other requests.
+        if fd_is_block_device(self.fd) {
+            return self.submit_sync_with_nop(user_data, |fd| {
+                punch_hole_dispatch(fd, offset, length)
+            });
+        }
+
         let (submitter, mut sq, _) = self.io_uring.split();
 
         let mode = FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE;
@@ -240,6 +276,12 @@ impl AsyncIo for RawFileAsync {
     }
 
     fn write_zeroes(&mut self, offset: u64, length: u64, user_data: u64) -> AsyncIoResult<()> {
+        if fd_is_block_device(self.fd) {
+            return self.submit_sync_with_nop(user_data, |fd| {
+                write_zeroes_dispatch(fd, offset, length)
+            });
+        }
+
         let (submitter, mut sq, _) = self.io_uring.split();
 
         let mode = FALLOC_FL_ZERO_RANGE | FALLOC_FL_KEEP_SIZE;

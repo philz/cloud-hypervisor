@@ -105,16 +105,31 @@ fn virtio_balloon_thread_rules() -> Vec<(i64, Vec<SeccompRule>)> {
     vec![(libc::SYS_fallocate, vec![])]
 }
 
+// Block device ioctls used to discard / zero ranges on block-backed disks
+// (e.g. ZFS zvols, LVM thin volumes, NVMe). cf. include/uapi/linux/fs.h
+const BLKDISCARD: u64 = 0x1277; // _IO(0x12, 119)
+const BLKZEROOUT: u64 = 0x127f; // _IO(0x12, 127)
+
 fn virtio_block_thread_rules() -> Vec<(i64, Vec<SeccompRule>)> {
+    let block_ioctls = or![
+        and![Cond::new(1, ArgLen::Dword, Eq, BLKDISCARD).unwrap()],
+        and![Cond::new(1, ArgLen::Dword, Eq, BLKZEROOUT).unwrap()],
+    ];
+    #[cfg(feature = "sev_snp")]
+    let block_ioctls = {
+        let mut v = block_ioctls;
+        v.extend(create_mshv_sev_snp_ioctl_seccomp_rule());
+        v
+    };
     vec![
         (libc::SYS_fallocate, vec![]),
         (libc::SYS_fcntl, vec![]),
         (libc::SYS_fdatasync, vec![]),
         (libc::SYS_fsync, vec![]),
+        (libc::SYS_fstat, vec![]),
         (libc::SYS_ftruncate, vec![]),
         (libc::SYS_getrandom, vec![]),
-        #[cfg(feature = "sev_snp")]
-        (libc::SYS_ioctl, create_mshv_sev_snp_ioctl_seccomp_rule()),
+        (libc::SYS_ioctl, block_ioctls),
         (libc::SYS_io_destroy, vec![]),
         (libc::SYS_io_getevents, vec![]),
         (libc::SYS_io_submit, vec![]),
